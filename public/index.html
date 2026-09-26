@@ -802,7 +802,7 @@
     const panel = document.getElementById("detail-panel");
     panel.dataset.id = id;
 
-    const url = `${BASE}/t/${id}`;
+    const url = `${BASE}/t/${p.token}`;
     document.getElementById("detail-title").textContent = p.label || "Untitled";
     document.getElementById("detail-url").textContent   = url;
     document.getElementById("detail-embed").value       =
