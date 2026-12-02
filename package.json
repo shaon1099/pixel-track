@@ -8,10 +8,11 @@
     "dev": "nodemon server.js"
   },
   "dependencies": {
-    "better-sqlite3": "^9.4.3",
-    "express": "^4.18.2",
-    "uuid": "^9.0.0"
-  },
+  "better-sqlite3": "^9.4.3",
+  "express": "^4.18.2",
+  "uuid": "^9.0.0",
+  "pg": "^8.13.1"
+},
   "devDependencies": {
     "nodemon": "^3.0.3"
   },
