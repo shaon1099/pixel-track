@@ -1,16 +1,72 @@
 const express = require("express");
-const Database = require("better-sqlite3");
+const { Pool, types } = require("pg");
 const { v4: uuidv4 } = require("uuid");
 const crypto = require("crypto");
 const path = require("path");
-const fs = require("fs");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const DB_PATH = process.env.DB_PATH || "./data/pixel-track.db";
-const TOKEN_SECRET = process.env.TOKEN_SECRET || "pixel-track-secret-change-me";
 
-// ── Token generator ───────────────────────────────────────────────────────────
+const {
+  DATABASE_URL,
+  TOKEN_SECRET,
+  ADMIN_USER,
+  ADMIN_PASSWORD
+} = process.env;
+
+if (!DATABASE_URL || !TOKEN_SECRET ||
+    !ADMIN_USER || !ADMIN_PASSWORD) {
+  throw new Error("Required environment variables missing");
+}
+
+// PostgreSQL connection
+types.setTypeParser(20, Number);
+
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  max: 5,
+  connectionTimeoutMillis: 30000
+});
+
+pool.on("error", () => {
+  console.error("Database connection error");
+});
+
+async function initDB() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS pixels (
+      id TEXT PRIMARY KEY,
+      token TEXT NOT NULL UNIQUE,
+      label TEXT NOT NULL DEFAULT '',
+      campaign TEXT NOT NULL DEFAULT '',
+      created_at BIGINT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS events (
+      id BIGSERIAL PRIMARY KEY,
+      pixel_id TEXT NOT NULL
+        REFERENCES pixels(id) ON DELETE CASCADE,
+      opened_at BIGINT NOT NULL,
+      ip TEXT,
+      user_agent TEXT,
+      referer TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS webhooks (
+      id TEXT PRIMARY KEY,
+      url TEXT NOT NULL,
+      label TEXT NOT NULL DEFAULT '',
+      created_at BIGINT NOT NULL,
+      last_fired_at BIGINT,
+      fire_count INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_events_pixel_id
+      ON events(pixel_id);
+  `);
+}
+
+// Token generation
 function makeToken(id) {
   return crypto
     .createHmac("sha256", TOKEN_SECRET)
@@ -19,142 +75,10 @@ function makeToken(id) {
     .slice(0, 10);
 }
 
-// ── Rate limiter (in-memory) ──────────────────────────────────────────────────
-// key: `${ip}:${pixelId}` → timestamp of last recorded open
-const rateLimitCache = new Map();
-const RATE_LIMIT_MS = 60 * 1000; // 60 seconds
-
-function isRateLimited(ip, pixelId) {
-  const key = `${ip}:${pixelId}`;
-  const last = rateLimitCache.get(key);
-  const now = Date.now();
-  if (last && now - last < RATE_LIMIT_MS) return true;
-  rateLimitCache.set(key, now);
-  return false;
-}
-
-// Clean up stale entries every 5 minutes
-setInterval(() => {
-  const cutoff = Date.now() - RATE_LIMIT_MS;
-  for (const [key, ts] of rateLimitCache) {
-    if (ts < cutoff) rateLimitCache.delete(key);
-  }
-}, 5 * 60 * 1000);
-
-// ── DB init ───────────────────────────────────────────────────────────────────
-const dataDir = path.dirname(DB_PATH);
-if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-
-const db = new Database(DB_PATH);
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS pixels (
-    id          TEXT PRIMARY KEY,
-    token       TEXT NOT NULL UNIQUE,
-    label       TEXT NOT NULL DEFAULT '',
-    campaign    TEXT NOT NULL DEFAULT '',
-    created_at  INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS events (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    pixel_id    TEXT NOT NULL,
-    opened_at   INTEGER NOT NULL,
-    ip          TEXT,
-    user_agent  TEXT,
-    referer     TEXT,
-    FOREIGN KEY (pixel_id) REFERENCES pixels(id)
-  );
-
-  CREATE TABLE IF NOT EXISTS webhooks (
-    id          TEXT PRIMARY KEY,
-    url         TEXT NOT NULL,
-    label       TEXT NOT NULL DEFAULT '',
-    created_at  INTEGER NOT NULL,
-    last_fired_at INTEGER,
-    fire_count  INTEGER NOT NULL DEFAULT 0
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_events_pixel_id ON events(pixel_id);
-  CREATE INDEX IF NOT EXISTS idx_events_opened_at ON events(opened_at);
-  CREATE INDEX IF NOT EXISTS idx_pixels_token ON pixels(token);
-`);
-
-// ── Prepared statements ───────────────────────────────────────────────────────
-const stmtInsertPixel = db.prepare(
-  "INSERT INTO pixels (id, token, label, campaign, created_at) VALUES (?, ?, ?, ?, ?)"
-);
-const stmtInsertEvent = db.prepare(
-  "INSERT INTO events (pixel_id, opened_at, ip, user_agent, referer) VALUES (?, ?, ?, ?, ?)"
-);
-const stmtGetPixelById = db.prepare("SELECT * FROM pixels WHERE id = ?");
-const stmtGetPixelByToken = db.prepare("SELECT * FROM pixels WHERE token = ?");
-const stmtListPixels = db.prepare(`
-  SELECT p.*,
-    COUNT(e.id) AS open_count,
-    MAX(e.opened_at) AS last_opened_at
-  FROM pixels p
-  LEFT JOIN events e ON e.pixel_id = p.id
-  GROUP BY p.id
-  ORDER BY p.created_at DESC
-`);
-const stmtGetEvents = db.prepare(
-  "SELECT * FROM events WHERE pixel_id = ? ORDER BY opened_at DESC LIMIT 100"
-);
-const stmtStats = db.prepare(`
-  SELECT
-    (SELECT COUNT(*) FROM pixels) AS total_pixels,
-    (SELECT COUNT(*) FROM events) AS total_opens,
-    (SELECT COUNT(DISTINCT pixel_id) FROM events) AS pixels_with_opens
-`);
-const stmtInsertWebhook = db.prepare(
-  "INSERT INTO webhooks (id, url, label, created_at) VALUES (?, ?, ?, ?)"
-);
-const stmtListWebhooks = db.prepare(
-  "SELECT * FROM webhooks ORDER BY created_at DESC"
-);
-const stmtDeleteWebhook = db.prepare("DELETE FROM webhooks WHERE id = ?");
-const stmtUpdateWebhookFired = db.prepare(
-  "UPDATE webhooks SET last_fired_at = ?, fire_count = fire_count + 1 WHERE id = ?"
-);
-
-// 1x1 transparent GIF
-const PIXEL_GIF = Buffer.from(
-  "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
-  "base64"
-);
-
-// ── Webhook dispatcher ────────────────────────────────────────────────────────
-async function fireWebhooks(payload) {
-  const webhooks = stmtListWebhooks.all();
-  for (const wh of webhooks) {
-    try {
-      const res = await fetch(wh.url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(5000),
-      });
-      stmtUpdateWebhookFired.run(Date.now(), wh.id);
-      console.log(`[webhook] fired ${wh.url} → ${res.status}`);
-    } catch (err) {
-      console.error(`[webhook] failed ${wh.url}: ${err.message}`);
-    }
-  }
-}
-
-// ── Middleware ────────────────────────────────────────────────────────────────
-// Dashboard and API authentication
-const ADMIN_USER = process.env.ADMIN_USER;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
-
-if (!ADMIN_USER || !ADMIN_PASSWORD) {
-  throw new Error("Admin credentials are required");
-}
-
+// Authentication
 app.use((req, res, next) => {
-  // Allow tracking image requests
-  if (req.method === "GET" && /^\/t\/[^/]+$/.test(req.path)) {
+  if (req.method === "GET" &&
+      /^\/t\/[^/]+$/.test(req.path)) {
     return next();
   }
 
@@ -162,130 +86,235 @@ app.use((req, res, next) => {
     ADMIN_USER + ":" + ADMIN_PASSWORD
   ).toString("base64");
 
-  const actual = req.headers.authorization || "";
-
   const hash = value =>
     crypto.createHash("sha256").update(value).digest();
 
-  if (crypto.timingSafeEqual(hash(actual), hash(expected))) {
+  if (crypto.timingSafeEqual(
+    hash(req.headers.authorization || ""),
+    hash(expected)
+  )) {
+    res.set("Cache-Control", "no-store");
     return next();
   }
 
   res.set("WWW-Authenticate", 'Basic realm="Pixel Track"');
-  return res.status(401).send("Authentication required");
+  res.status(401).send("Authentication required");
 });
 
-app.use(express.json());
+app.use(express.json({ limit: "32kb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
+// Async route error handling
+const route = fn => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch(next);
 
-// ── Tracking endpoint ─────────────────────────────────────────────────────────
-app.get("/t/:token", (req, res) => {
-  const pixel = stmtGetPixelByToken.get(req.params.token);
+// Transparent tracking image
+const PIXEL_GIF = Buffer.from(
+  "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+  "base64"
+);
+
+// Rate limiting
+const recent = new Map();
+
+setInterval(() => {
+  for (const [key, time] of recent) {
+    if (Date.now() - time >= 60000) {
+      recent.delete(key);
+    }
+  }
+}, 60000).unref();
+
+// Public tracking endpoint
+app.get("/t/:token", route(async (req, res) => {
+  const result = await pool.query(
+    "SELECT id FROM pixels WHERE token = $1",
+    [req.params.token]
+  );
+
+  const pixel = result.rows[0];
 
   if (pixel) {
-    const ip =
-      req.headers["x-forwarded-for"]?.split(",")[0].trim() ||
-      req.socket.remoteAddress;
+    const key = pixel.id;
+    const now = Date.now();
 
-    if (!isRateLimited(ip, pixel.id)) {
-      const now = Date.now();
-      stmtInsertEvent.run(
-        pixel.id,
-        now,
-        ip,
-        req.headers["user-agent"] || null,
-        req.headers["referer"] || null
+    if (now - (recent.get(key) || 0) >= 60000) {
+      await pool.query(
+        `INSERT INTO events (pixel_id, opened_at)
+         VALUES ($1, $2)`,
+        [pixel.id, now]
       );
 
-      fireWebhooks({
-        event: "pixel.opened",
-        pixel_id: pixel.id,
-        token: pixel.token,
-        label: pixel.label,
-        campaign: pixel.campaign,
-        opened_at: now,
-        ip,
-        user_agent: req.headers["user-agent"] || null,
-        referer: req.headers["referer"] || null,
-      }).catch(() => {});
-    } else {
-      console.log(`[rate-limit] skipped ${ip} → ${pixel.id}`);
+      recent.set(key, now);
     }
   }
 
   res.set({
     "Content-Type": "image/gif",
-    "Cache-Control": "no-store, no-cache, must-revalidate, proxy-revalidate",
-    Pragma: "no-cache",
-    Expires: "0",
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+    "Expires": "0"
   });
+
   res.send(PIXEL_GIF);
-});
+}));
 
-// ── API ───────────────────────────────────────────────────────────────────────
-
-// POST /api/pixels
-app.post("/api/pixels", (req, res) => {
-  const { label = "", campaign = "" } = req.body || {};
+// Create tracked pixel
+app.post("/api/pixels", route(async (req, res) => {
+  const label = String(req.body?.label || "");
+  const campaign = String(req.body?.campaign || "");
   const id = uuidv4();
   const token = makeToken(id);
-  stmtInsertPixel.run(id, token, label, campaign, Date.now());
+
+  await pool.query(
+    `INSERT INTO pixels
+     (id, token, label, campaign, created_at)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [id, token, label, campaign, Date.now()]
+  );
+
   res.status(201).json({ id, token, label, campaign });
-});
+}));
 
-// GET /api/pixels
-app.get("/api/pixels", (_req, res) => {
-  res.json(stmtListPixels.all());
-});
+// List tracked pixels
+app.get("/api/pixels", route(async (req, res) => {
+  const result = await pool.query(`
+    SELECT p.*,
+      COUNT(e.id) AS open_count,
+      MIN(e.opened_at) AS first_opened_at,
+      MAX(e.opened_at) AS last_opened_at
+    FROM pixels p
+    LEFT JOIN events e ON e.pixel_id = p.id
+    GROUP BY p.id
+    ORDER BY p.created_at DESC
+  `);
 
-// GET /api/pixels/:id
-app.get("/api/pixels/:id", (req, res) => {
-  const pixel = stmtGetPixelById.get(req.params.id);
-  if (!pixel) return res.status(404).json({ error: "Pixel not found" });
-  const events = stmtGetEvents.all(req.params.id);
-  res.json({ ...pixel, events });
-});
+  res.json(result.rows);
+}));
 
-// DELETE /api/pixels/:id
-app.delete("/api/pixels/:id", (req, res) => {
-  const pixel = stmtGetPixelById.get(req.params.id);
-  if (!pixel) return res.status(404).json({ error: "Pixel not found" });
-  db.prepare("DELETE FROM events WHERE pixel_id = ?").run(req.params.id);
-  db.prepare("DELETE FROM pixels WHERE id = ?").run(req.params.id);
-  res.json({ success: true });
-});
+// Get individual pixel
+app.get("/api/pixels/:id", route(async (req, res) => {
+  const result = await pool.query(
+    "SELECT * FROM pixels WHERE id = $1",
+    [req.params.id]
+  );
 
-// GET /api/stats
-app.get("/api/stats", (_req, res) => {
-  res.json(stmtStats.get());
-});
-
-// POST /api/webhooks
-app.post("/api/webhooks", (req, res) => {
-  const { url, label = "" } = req.body || {};
-  if (!url || !/^https?:\/\/.+/.test(url)) {
-    return res.status(400).json({ error: "Valid URL required" });
+  if (!result.rows.length) {
+    return res.status(404).json({
+      error: "Pixel not found"
+    });
   }
-  const id = uuidv4();
-  stmtInsertWebhook.run(id, url, label, Date.now());
-  res.status(201).json({ id, url, label });
-});
 
-// GET /api/webhooks
-app.get("/api/webhooks", (_req, res) => {
-  res.json(stmtListWebhooks.all());
-});
+  const events = await pool.query(
+    `SELECT * FROM events
+     WHERE pixel_id = $1
+     ORDER BY opened_at DESC LIMIT 100`,
+    [req.params.id]
+  );
 
-// DELETE /api/webhooks/:id
-app.delete("/api/webhooks/:id", (req, res) => {
-  stmtDeleteWebhook.run(req.params.id);
+  res.json({
+    ...result.rows[0],
+    events: events.rows
+  });
+}));
+
+// NEW: Edit or relabel a pixel
+app.patch("/api/pixels/:id", route(async (req, res) => {
+  const { label, campaign } = req.body || {};
+
+  if (typeof label !== "string" ||
+      typeof campaign !== "string") {
+    return res.status(400).json({
+      error: "Label and campaign are required"
+    });
+  }
+
+  const result = await pool.query(
+    `UPDATE pixels
+     SET label = $1, campaign = $2
+     WHERE id = $3
+     RETURNING *`,
+    [label.trim(), campaign.trim(), req.params.id]
+  );
+
+  if (!result.rows.length) {
+    return res.status(404).json({
+      error: "Pixel not found"
+    });
+  }
+
+  res.json(result.rows[0]);
+}));
+
+// Delete tracked pixel and its events
+app.delete("/api/pixels/:id", route(async (req, res) => {
+  const result = await pool.query(
+    "DELETE FROM pixels WHERE id = $1",
+    [req.params.id]
+  );
+
+  if (!result.rowCount) {
+    return res.status(404).json({
+      error: "Pixel not found"
+    });
+  }
+
   res.json({ success: true });
+}));
+
+// Dashboard statistics
+app.get("/api/stats", route(async (req, res) => {
+  const result = await pool.query(`
+    SELECT
+      (SELECT COUNT(*) FROM pixels) AS total_pixels,
+      (SELECT COUNT(*) FROM events) AS total_opens,
+      (SELECT COUNT(DISTINCT pixel_id)
+       FROM events) AS pixels_with_opens
+  `);
+
+  res.json(result.rows[0]);
+}));
+
+// Webhook configuration disabled for now
+app.get("/api/webhooks", (req, res) => {
+  res.json([]);
 });
 
-// ── Start ─────────────────────────────────────────────────────────────────────
-app.listen(PORT, () => {
-  console.log(`pixel-track running on http://localhost:${PORT}`);
+app.post("/api/webhooks", (req, res) => {
+  res.status(403).json({
+    error: "Webhooks are disabled"
+  });
 });
+
+app.delete("/api/webhooks/:id", (req, res) => {
+  res.status(403).json({
+    error: "Webhooks are disabled"
+  });
+});
+
+// Error handling
+app.use((err, req, res, next) => {
+  console.error("Request failed:", err.code || err.name);
+
+  if (res.headersSent) return next(err);
+
+  res.status(500).json({
+    error: "Internal server error"
+  });
+});
+
+// Start server after connecting to Neon
+initDB()
+  .then(() => {
+    console.log("Neon PostgreSQL connected successfully");
+
+    app.listen(PORT, () => {
+      console.log(`Pixel Track running on port ${PORT}`);
+    });
+  })
+  .catch(() => {
+    console.error("PostgreSQL initialization failed");
+    process.exit(1);
+  });
 
 module.exports = app;
