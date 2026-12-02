@@ -144,8 +144,40 @@ async function fireWebhooks(payload) {
 }
 
 // ── Middleware ────────────────────────────────────────────────────────────────
+// Dashboard and API authentication
+const ADMIN_USER = process.env.ADMIN_USER;
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+
+if (!ADMIN_USER || !ADMIN_PASSWORD) {
+  throw new Error("Admin credentials are required");
+}
+
+app.use((req, res, next) => {
+  // Allow tracking image requests
+  if (req.method === "GET" && /^\/t\/[^/]+$/.test(req.path)) {
+    return next();
+  }
+
+  const expected = "Basic " + Buffer.from(
+    ADMIN_USER + ":" + ADMIN_PASSWORD
+  ).toString("base64");
+
+  const actual = req.headers.authorization || "";
+
+  const hash = value =>
+    crypto.createHash("sha256").update(value).digest();
+
+  if (crypto.timingSafeEqual(hash(actual), hash(expected))) {
+    return next();
+  }
+
+  res.set("WWW-Authenticate", 'Basic realm="Pixel Track"');
+  return res.status(401).send("Authentication required");
+});
+
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
+
 
 // ── Tracking endpoint ─────────────────────────────────────────────────────────
 app.get("/t/:token", (req, res) => {
