@@ -1,320 +1,98 @@
-const express = require("express");
-const { Pool, types } = require("pg");
-const { v4: uuidv4 } = require("uuid");
-const crypto = require("crypto");
-const path = require("path");
-
+// Pixel Track Pro v2 — PostgreSQL; non-destructive migration from v1.
+'use strict';
+const express = require('express');
+const { Pool, types } = require('pg');
+const crypto = require('crypto');
+const path = require('path');
 const app = express();
-const PORT = process.env.PORT || 3000;
-
-const {
-  DATABASE_URL,
-  TOKEN_SECRET,
-  ADMIN_USER,
-  ADMIN_PASSWORD
-} = process.env;
-
-if (!DATABASE_URL || !TOKEN_SECRET ||
-    !ADMIN_USER || !ADMIN_PASSWORD) {
-  throw new Error("Required environment variables missing");
-}
-
-// PostgreSQL connection
+const { DATABASE_URL, ADMIN_USER, ADMIN_PASSWORD, TOKEN_SECRET } = process.env;
+if (![DATABASE_URL, ADMIN_USER, ADMIN_PASSWORD, TOKEN_SECRET].every(Boolean)) throw Error('Missing required environment variables');
 types.setTypeParser(20, Number);
-
-const pool = new Pool({
-  connectionString: DATABASE_URL,
-  max: 5,
-  connectionTimeoutMillis: 30000
-});
-
-pool.on("error", () => {
-  console.error("Database connection error");
-});
-
-async function initDB() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS pixels (
-      id TEXT PRIMARY KEY,
-      token TEXT NOT NULL UNIQUE,
-      label TEXT NOT NULL DEFAULT '',
-      campaign TEXT NOT NULL DEFAULT '',
-      created_at BIGINT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS events (
-      id BIGSERIAL PRIMARY KEY,
-      pixel_id TEXT NOT NULL
-        REFERENCES pixels(id) ON DELETE CASCADE,
-      opened_at BIGINT NOT NULL,
-      ip TEXT,
-      user_agent TEXT,
-      referer TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS webhooks (
-      id TEXT PRIMARY KEY,
-      url TEXT NOT NULL,
-      label TEXT NOT NULL DEFAULT '',
-      created_at BIGINT NOT NULL,
-      last_fired_at BIGINT,
-      fire_count INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_events_pixel_id
-      ON events(pixel_id);
-  `);
+const pool = new Pool({connectionString:DATABASE_URL,max:5,connectionTimeoutMillis:30000});
+pool.on('error', e => console.error('Database pool error',e.code || e.name));
+const wrap = fn => (req,res,next)=>Promise.resolve(fn(req,res,next)).catch(next);
+const text = (v,n=2000)=>String(v??'').trim().slice(0,n);
+const gif=Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7','base64');
+async function init(){
+ await pool.query(`
+ CREATE TABLE IF NOT EXISTS pixels(id TEXT PRIMARY KEY,token TEXT NOT NULL UNIQUE,label TEXT NOT NULL DEFAULT '',campaign TEXT NOT NULL DEFAULT '',created_at BIGINT NOT NULL);
+ CREATE TABLE IF NOT EXISTS events(id BIGSERIAL PRIMARY KEY,pixel_id TEXT NOT NULL REFERENCES pixels(id) ON DELETE CASCADE,opened_at BIGINT NOT NULL,ip TEXT,user_agent TEXT,referer TEXT);
+ ALTER TABLE pixels ADD COLUMN IF NOT EXISTS sender TEXT NOT NULL DEFAULT '';
+ ALTER TABLE pixels ADD COLUMN IF NOT EXISTS cc TEXT NOT NULL DEFAULT '';
+ ALTER TABLE pixels ADD COLUMN IF NOT EXISTS state TEXT NOT NULL DEFAULT 'legacy';
+ ALTER TABLE pixels ADD COLUMN IF NOT EXISTS sent_at BIGINT;
+ ALTER TABLE pixels ADD COLUMN IF NOT EXISTS activated_at BIGINT;
+ ALTER TABLE pixels ADD COLUMN IF NOT EXISTS reset_at BIGINT;
+ CREATE INDEX IF NOT EXISTS events_pixel_time_idx ON events(pixel_id,opened_at DESC);`);
 }
-
-// Token generation
-function makeToken(id) {
-  return crypto
-    .createHmac("sha256", TOKEN_SECRET)
-    .update(id)
-    .digest("base64url")
-    .slice(0, 10);
+app.disable('x-powered-by');
+app.use((req,res,next)=>{
+ res.set('Cache-Control','no-store');
+ if ((req.method==='GET'||req.method==='HEAD') && /^\/t\/[^/]+$/.test(req.path)) return next();
+ const digest = s=>crypto.createHash('sha256').update(s).digest();
+ const expected='Basic '+Buffer.from(ADMIN_USER+':'+ADMIN_PASSWORD).toString('base64');
+ if(!crypto.timingSafeEqual(digest(req.headers.authorization||''),digest(expected))){res.set('WWW-Authenticate','Basic realm="Pixel Track"');return res.status(401).send('Authentication required');}
+ // JSON-only write routes plus no CORS prevent ordinary cross-site form writes.
+ // Extension API calls use explicit Basic credentials over HTTPS.
+ next();
+});
+app.use(express.json({limit:'32kb'}));
+app.use(express.static(path.join(__dirname,'public')));
+app.head('/t/:token', (req,res)=>res.status(200).type('gif').end());
+app.get('/t/:token',wrap(async(req,res)=>{
+ res.set({'Cache-Control':'no-store, no-cache, must-revalidate','Pragma':'no-cache','Expires':'0'});
+ const client=await pool.connect();
+ let pending=false;
+ try {
+  await client.query('BEGIN');
+  const p=(await client.query('SELECT id,state,activated_at,reset_at FROM pixels WHERE token=$1 FOR UPDATE',[req.params.token])).rows[0];
+  if(p && ['sent','legacy'].includes(p.state)){
+   const now=Date.now();
+   const cutoff=Math.max(now-60000,p.reset_at||0,p.activated_at||0);
+   const recent=await client.query('SELECT 1 FROM events WHERE pixel_id=$1 AND opened_at >= $2 LIMIT 1',[p.id,cutoff]);
+   if(!recent.rowCount) await client.query('INSERT INTO events(pixel_id,opened_at) VALUES($1,$2)',[p.id,now]);
+  } else pending=true;
+  await client.query('COMMIT');
+ } catch(e){await client.query('ROLLBACK');throw e;}finally{client.release();}
+ // Do not supply a cacheable image while a message has not been sent.
+ if(pending) return res.status(404).end();
+ res.type('gif').send(gif);
+}));
+function jsonOnly(req,res,next){if(!req.is('application/json'))return res.sendStatus(415);next();}
+async function create(req,res,modern){
+ const id=crypto.randomUUID(); const token=crypto.randomBytes(24).toString('base64url');
+ const label=text(req.body?.label), campaign=text(req.body?.campaign), sender=modern?text(req.body?.sender):'', cc=modern?text(req.body?.cc):'';
+ const state=modern?'pending':'legacy';
+ await pool.query('INSERT INTO pixels(id,token,label,campaign,created_at,sender,cc,state) VALUES($1,$2,$3,$4,$5,$6,$7,$8)',[id,token,label,campaign,Date.now(),sender,cc,state]);
+ res.status(201).json({id,token,label,campaign,state});
 }
-
-// Authentication
-app.use((req, res, next) => {
-  if (req.method === "GET" &&
-      /^\/t\/[^/]+$/.test(req.path)) {
-    return next();
-  }
-
-  const expected = "Basic " + Buffer.from(
-    ADMIN_USER + ":" + ADMIN_PASSWORD
-  ).toString("base64");
-
-  const hash = value =>
-    crypto.createHash("sha256").update(value).digest();
-
-  if (crypto.timingSafeEqual(
-    hash(req.headers.authorization || ""),
-    hash(expected)
-  )) {
-    res.set("Cache-Control", "no-store");
-    return next();
-  }
-
-  res.set("WWW-Authenticate", 'Basic realm="Pixel Track"');
-  res.status(401).send("Authentication required");
-});
-
-app.use(express.json({ limit: "32kb" }));
-app.use(express.static(path.join(__dirname, "public")));
-
-// Async route error handling
-const route = fn => (req, res, next) =>
-  Promise.resolve(fn(req, res, next)).catch(next);
-
-// Transparent tracking image
-const PIXEL_GIF = Buffer.from(
-  "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
-  "base64"
-);
-
-// Rate limiting
-const recent = new Map();
-
-setInterval(() => {
-  for (const [key, time] of recent) {
-    if (Date.now() - time >= 60000) {
-      recent.delete(key);
-    }
-  }
-}, 60000).unref();
-
-// Public tracking endpoint
-app.get("/t/:token", route(async (req, res) => {
-  const result = await pool.query(
-    "SELECT id FROM pixels WHERE token = $1",
-    [req.params.token]
-  );
-
-  const pixel = result.rows[0];
-
-  if (pixel) {
-    const key = pixel.id;
-    const now = Date.now();
-
-    if (now - (recent.get(key) || 0) >= 60000) {
-      await pool.query(
-        `INSERT INTO events (pixel_id, opened_at)
-         VALUES ($1, $2)`,
-        [pixel.id, now]
-      );
-
-      recent.set(key, now);
-    }
-  }
-
-  res.set({
-    "Content-Type": "image/gif",
-    "Cache-Control": "no-store, no-cache, must-revalidate",
-    "Pragma": "no-cache",
-    "Expires": "0"
-  });
-
-  res.send(PIXEL_GIF);
+app.post('/api/pixels',jsonOnly,wrap((req,res)=>create(req,res,false)));
+app.post('/api/v2/pixels',jsonOnly,wrap((req,res)=>create(req,res,true)));
+app.post('/api/v2/pixels/:id/activate',jsonOnly,wrap(async(req,res)=>{
+ const now=Date.now();const supplied=Number(req.body?.sent_at);const sentAt=Number.isSafeInteger(supplied)&&supplied>0&&supplied<=now+60000?Math.min(now,supplied):now;
+ const result=await pool.query(`UPDATE pixels SET state='sent',sent_at=COALESCE(sent_at,$2),activated_at=COALESCE(activated_at,$3) WHERE id=$1 AND state IN ('pending','sent') RETURNING id,state,sent_at`,[req.params.id,sentAt,now]);
+ if(!result.rowCount)return res.sendStatus(404);res.json(result.rows[0]);
 }));
-
-// Create tracked pixel
-app.post("/api/pixels", route(async (req, res) => {
-  const label = String(req.body?.label || "");
-  const campaign = String(req.body?.campaign || "");
-  const id = uuidv4();
-  const token = makeToken(id);
-
-  await pool.query(
-    `INSERT INTO pixels
-     (id, token, label, campaign, created_at)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [id, token, label, campaign, Date.now()]
-  );
-
-  res.status(201).json({ id, token, label, campaign });
+app.post('/api/v2/pixels/:id/cancel',jsonOnly,wrap(async(req,res)=>{
+ await pool.query("UPDATE pixels SET state='cancelled' WHERE id=$1 AND state='pending'",[req.params.id]);res.json({success:true});
 }));
-
-// List tracked pixels
-app.get("/api/pixels", route(async (req, res) => {
-  const result = await pool.query(`
-    SELECT p.*,
-      COUNT(e.id) AS open_count,
-      MIN(e.opened_at) AS first_opened_at,
-      MAX(e.opened_at) AS last_opened_at
-    FROM pixels p
-    LEFT JOIN events e ON e.pixel_id = p.id
-    GROUP BY p.id
-    ORDER BY p.created_at DESC
-  `);
-
-  res.json(result.rows);
+const aggregate=`SELECT p.id,p.label,p.campaign,p.sender,p.cc,p.state,p.created_at,p.sent_at,p.activated_at,p.reset_at,
+ COUNT(e.id) AS open_count,MIN(e.opened_at) AS first_opened_at,MAX(e.opened_at) AS last_opened_at
+ FROM pixels p LEFT JOIN events e ON e.pixel_id=p.id AND e.opened_at>=COALESCE(p.activated_at,0) AND e.opened_at>COALESCE(p.reset_at,-1)`;
+app.get('/api/pixels',wrap(async(req,res)=>res.json((await pool.query(aggregate+' GROUP BY p.id ORDER BY COALESCE(p.sent_at,p.created_at) DESC')).rows)));
+app.get('/api/pixels/:id',wrap(async(req,res)=>{
+ const p=(await pool.query(aggregate+' WHERE p.id=$1 GROUP BY p.id',[req.params.id])).rows[0];if(!p)return res.sendStatus(404);
+ p.events=(await pool.query('SELECT opened_at FROM events WHERE pixel_id=$1 AND opened_at >= $2 AND opened_at > $3 ORDER BY opened_at DESC LIMIT 200',[p.id,p.activated_at||0,p.reset_at||-1])).rows;res.json(p);
 }));
-
-// Get individual pixel
-app.get("/api/pixels/:id", route(async (req, res) => {
-  const result = await pool.query(
-    "SELECT * FROM pixels WHERE id = $1",
-    [req.params.id]
-  );
-
-  if (!result.rows.length) {
-    return res.status(404).json({
-      error: "Pixel not found"
-    });
-  }
-
-  const events = await pool.query(
-    `SELECT * FROM events
-     WHERE pixel_id = $1
-     ORDER BY opened_at DESC LIMIT 100`,
-    [req.params.id]
-  );
-
-  res.json({
-    ...result.rows[0],
-    events: events.rows
-  });
+app.patch('/api/pixels/:id',jsonOnly,wrap(async(req,res)=>{
+ if(typeof req.body?.label!=='string'||typeof req.body?.campaign!=='string')return res.sendStatus(400);
+ const result=await pool.query('UPDATE pixels SET label=$1,campaign=$2 WHERE id=$3 RETURNING id',[text(req.body.label),text(req.body.campaign),req.params.id]);if(!result.rowCount)return res.sendStatus(404);res.json({success:true});
 }));
-
-// NEW: Edit or relabel a pixel
-app.patch("/api/pixels/:id", route(async (req, res) => {
-  const { label, campaign } = req.body || {};
-
-  if (typeof label !== "string" ||
-      typeof campaign !== "string") {
-    return res.status(400).json({
-      error: "Label and campaign are required"
-    });
-  }
-
-  const result = await pool.query(
-    `UPDATE pixels
-     SET label = $1, campaign = $2
-     WHERE id = $3
-     RETURNING *`,
-    [label.trim(), campaign.trim(), req.params.id]
-  );
-
-  if (!result.rows.length) {
-    return res.status(404).json({
-      error: "Pixel not found"
-    });
-  }
-
-  res.json(result.rows[0]);
+app.post('/api/pixels/:id/reset',jsonOnly,wrap(async(req,res)=>{
+ const r=await pool.query('UPDATE pixels SET reset_at=$2 WHERE id=$1 RETURNING id',[req.params.id,Date.now()]);if(!r.rowCount)return res.sendStatus(404);res.json({success:true});
 }));
-
-// Delete tracked pixel and its events
-app.delete("/api/pixels/:id", route(async (req, res) => {
-  const result = await pool.query(
-    "DELETE FROM pixels WHERE id = $1",
-    [req.params.id]
-  );
-
-  if (!result.rowCount) {
-    return res.status(404).json({
-      error: "Pixel not found"
-    });
-  }
-
-  res.json({ success: true });
-}));
-
-// Dashboard statistics
-app.get("/api/stats", route(async (req, res) => {
-  const result = await pool.query(`
-    SELECT
-      (SELECT COUNT(*) FROM pixels) AS total_pixels,
-      (SELECT COUNT(*) FROM events) AS total_opens,
-      (SELECT COUNT(DISTINCT pixel_id)
-       FROM events) AS pixels_with_opens
-  `);
-
-  res.json(result.rows[0]);
-}));
-
-// Webhook configuration disabled for now
-app.get("/api/webhooks", (req, res) => {
-  res.json([]);
-});
-
-app.post("/api/webhooks", (req, res) => {
-  res.status(403).json({
-    error: "Webhooks are disabled"
-  });
-});
-
-app.delete("/api/webhooks/:id", (req, res) => {
-  res.status(403).json({
-    error: "Webhooks are disabled"
-  });
-});
-
-// Error handling
-app.use((err, req, res, next) => {
-  console.error("Request failed:", err.code || err.name);
-
-  if (res.headersSent) return next(err);
-
-  res.status(500).json({
-    error: "Internal server error"
-  });
-});
-
-// Start server after connecting to Neon
-initDB()
-  .then(() => {
-    console.log("Neon PostgreSQL connected successfully");
-
-    app.listen(PORT, () => {
-      console.log(`Pixel Track running on port ${PORT}`);
-    });
-  })
-  .catch(() => {
-    console.error("PostgreSQL initialization failed");
-    process.exit(1);
-  });
-
-module.exports = app;
+app.delete('/api/pixels/:id',jsonOnly,wrap(async(req,res)=>{const r=await pool.query('DELETE FROM pixels WHERE id=$1',[req.params.id]);if(!r.rowCount)return res.sendStatus(404);res.json({success:true});}));
+app.get('/api/stats',wrap(async(req,res)=>{const rows=(await pool.query(aggregate+' GROUP BY p.id')).rows.filter(p=>p.state==='sent');res.json({total_pixels:rows.length,total_opens:rows.reduce((s,p)=>s+p.open_count,0),pixels_with_opens:rows.filter(p=>p.open_count>0).length});}));
+app.get('/api/webhooks',(req,res)=>res.json([]));
+app.use((err,req,res,next)=>{console.error('Request failed',err.code||err.name);if(res.headersSent)return next(err);res.status(500).json({error:'Internal server error'});});
+init().then(()=>app.listen(process.env.PORT||3000,()=>console.log('Pixel Track Pro v2: PostgreSQL connected; server ready'))).catch(e=>{console.error('Initialization failed',e.code||e.name);process.exit(1);});
