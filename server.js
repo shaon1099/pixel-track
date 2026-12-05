@@ -68,7 +68,7 @@ const loginPage=(error='')=>`<!doctype html><html lang="en"><head><meta charset=
 const inlineScript=(fs.readFileSync(path.join(__dirname,'public','index.html'),'utf8').match(/<script>([\s\S]*?)<\/script>/)||[])[1];
 if(!inlineScript)throw Error('Dashboard script missing');
 const scriptHash=crypto.createHash('sha256').update(inlineScript.replace(/\r\n?/g,'\n')).digest('base64');
-app.use((req,res,next)=>{res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'no-referrer','Strict-Transport-Security':'max-age=31536000','Permissions-Policy':'camera=(), microphone=(), geolocation=()','Content-Security-Policy':"default-src 'none'; script-src 'sha256-"+scriptHash+"'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"});next();});
+app.use((req,res,next)=>{res.set({'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'same-origin','Strict-Transport-Security':'max-age=31536000','Permissions-Policy':'camera=(), microphone=(), geolocation=()','Content-Security-Policy':"default-src 'none'; script-src 'sha256-"+scriptHash+"'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"});next();});
 app.get('/login',(req,res)=>{if(currentSession(req))return res.redirect('/');res.type('html').send(loginPage());});
 app.post('/login',express.urlencoded({extended:false,limit:'4kb'}),(req,res)=>{
  if(req.get('origin')!==ORIGIN)return res.sendStatus(403);
